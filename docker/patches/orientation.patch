@@ -1,0 +1,104 @@
+Orientation of OPF_3d during an occlusion (optional, not applied in the image).
+
+The released code predicts one constant orientation for all hidden frames. This
+patch fits a constant turn per frame to the last 50 orientations and lets the
+predicted orientation advance. It also takes the measured angles at the turn of
+2 pi nearest to the estimate, so the estimate does not get lost when an angle
+jumps from pi to -pi. The estimated angles can therefore grow beyond pi.
+Results: docker/REPLICATION_LOG.md, section "Optional patch for the orientation".
+
+Apply it before the build: git apply docker/patches/orientation.patch
+
+diff --git a/opf.py b/opf.py
+--- a/opf.py
++++ b/opf.py
+@@ -2,9 +2,8 @@ import numpy as np
+ from scipy.stats import norm
+ import cv2
+ import utils
+-import transforms3d as t3d
+ import pybullet as pb
+-from math import pi
++from scipy.spatial.transform import Rotation
+ 
+ 
+ class OPF_3d:
+@@ -67,7 +66,9 @@ class OPF_3d:
+         """
+         self.weights.fill(1.)
+         dist = np.linalg.norm(self.particles - measurement[:3], axis=1)
+-        dist1 = np.linalg.norm(self.particles1 - measurement[3:], axis=1)
++        # use the turn of 2 pi that is nearest to the current estimate
++        angles = self.curr_pos1 + (measurement[3:] - self.curr_pos1 + np.pi) % (2 * np.pi) - np.pi
++        dist1 = np.linalg.norm(self.particles1 - angles, axis=1)
+ 
+         self.weights *= norm(dist, self.R).pdf(0)
+         self.weights += 1.e-300
+@@ -87,6 +88,26 @@ class OPF_3d:
+             self.static = 0
+             self.hidden_count = 0
+ 
++    @staticmethod
++    def fit_rotation(euler_angles):
++        """Fit a constant turn (rotation vector per frame) to a history of Euler angles.
++
++        Frames far from the common turn are left out: the estimate needs several
++        frames to converge at the start or after a jump of the angles.
++
++        Returns the fitted orientation at the last frame and the turn per frame.
++        """
++        rots = Rotation.from_euler('xyz', euler_angles)
++        t = np.arange(len(euler_angles)) - (len(euler_angles) - 1)
++        omega = np.median((rots[1:] * rots[:-1].inv()).as_rotvec(), axis=0)
++        # without the common turn, the orientations are almost equal
++        flat = Rotation.from_rotvec(-t[:, None] * omega) * rots
++        ref = min(flat, key=lambda r: (flat * r.inv()).magnitude().sum())
++        rest = (flat * ref.inv()).as_rotvec()
++        good = np.linalg.norm(rest, axis=1) < 0.3
++        slope, offset = np.polyfit(t[good], rest[good], 1)
++        return Rotation.from_rotvec(offset) * ref, omega + slope
++
+     def OP_update(self, occluders):
+         """Object permanence update when the object is occluded.
+ 
+@@ -113,33 +134,17 @@ class OPF_3d:
+                 py_fit = np.polynomial.polynomial.Polynomial.fit(time_steps, y, 1).convert().coef
+                 pz_fit = np.polynomial.polynomial.Polynomial.fit(time_steps, z, 1).convert().coef
+ 
+-                euler_angles = traj[:, 3:]
+-                axis, angle = [], []
+-                prev_ax0 = None
+-                for eangle in euler_angles:
+-                    axangle = pb.getAxisAngleFromQuaternion(pb.getQuaternionFromEuler(eangle))
+-                    ax, ang = np.array(axangle[0]), axangle[1]
+-                    if prev_ax0 is not None and (round(ax[0] - prev_ax0) != 0 or round(ax[0] - axis[-1][0]) != 0):
+-                        axis.append(-ax)
+-                        angle.append(4 * pi - ang)
+-                    else:
+-                        axis.append(ax)
+-                        angle.append(ang)
+-                    prev_ax0 = ax[0]
+-
+-                axis = np.array(axis)
+-                angle = np.array(angle)
+-                mean_axis = np.mean(axis, axis=0)
+-                mean_angle = np.mean(angle[1:] - angle[:-1])
+-
+-                for i in range(51, 1001):
++                rots, omega = self.fit_rotation(traj[:, 3:])
++                steps = np.arange(51, 1001)
++                angles = (Rotation.from_rotvec((steps - 49)[:, None] * omega) * rots).as_euler('xyz')
++
++                for i, angle in zip(steps, angles):
+                     px = px_fit[0] + px_fit[1] * i
+                     py = py_fit[0] + py_fit[1] * i
+                     pz = pz_fit[0] + pz_fit[1] * i
+-                    wx, wy, wz = t3d.euler.axangle2euler(mean_axis, mean_angle)
+-                    self.future_pred.append(np.array([px, py, pz, wx, wy, wz]))
++                    self.future_pred.append(np.array([px, py, pz, *angle]))
+ 
+-            hidden_scale = 2 * np.linalg.norm(self.future_pred[0] - self.future_pred[1])
++            hidden_scale = 2 * np.linalg.norm(self.future_pred[0][:3] - self.future_pred[1][:3])
+             self.hidden_factor += hidden_scale
+             self.hidden_count += 1
+             self.update(self.future_pred[self.hidden_count], hidden=1)
